@@ -650,6 +650,8 @@ Built-in adapter examples:
 - `eot_harness.soniox_adapter:SonioxStreamingAdapter`
 - `eot_harness.openai_realtime_adapter:OpenAIRealtime2Adapter`
 - `eot_harness.gradium_adapter:GradiumStreamingAdapter`
+- `eot_harness.gradium_stt_v2_adapter:GradiumSttV2Adapter` (also `GradiumSttV2ResponsiveAdapter`, `GradiumSttV2PrudentAdapter`)
+- `eot_harness.gradium_stt_v2_adapter:GradiumSttV2ScorerAdapter`
 - `eot_harness.baton_adapter:BatonAdapter`
 - `eot_harness.p99lab_turn_adapter:P99LabTurn1Adapter`
 - `eot_harness.p99lab_turn_adapter:P99LabTurn1MiniAdapter`
@@ -679,6 +681,30 @@ language, so the adapter sends the row language when Gradium accepts it as a
 hint, and `any` (the server detects the language) otherwise: id, tr and zh
 among the benchmark languages. It requires
 `GRADIUM_API_KEY` and targets `https://api.gradium.ai/api` by default.
+
+`GradiumSttV2Adapter` benchmarks the `STTv2` end-of-turn detection of
+livekit-plugins-gradium: its scorer and `EndOfTurnPredictor`, loaded unchanged from a
+plugin checkout (`GRADIUM_STT_V2_SRC`, required), drive a live Gradium
+session, and every flush the plugin would send around the predictor is sent. `p_eot`
+is the plugin's decision: `0.0` in a silence span until the step at which the predictor
+ends the turn, `1.0` after. Each eagerness preset is one run and one operating point: read `responsive`,
+`balanced` and `prudent` at the 10%, 5% and 2% budgets they were calibrated for.
+Weights are the plugin's choice: the bundled `default` file's weight set for the row's
+language, or the plugin's `min(p2, p3)` fallback for a language the file leaves out.
+Today's file has one set, trained on the 13 non-English languages, so only English is
+held out. Audio goes out in lockstep with
+the server's steps, 160 ms ahead, and pauses while a flush is pending, so runs are
+reproducible; latency is the decision time in the server's audio time. It leaves out
+the transcript delivery that follows a commit (the flush that returns the words held by
+the model delay), which events.parquet records. It requires `GRADIUM_API_KEY`; one key allows 12
+concurrent sessions and the adapter uses 6 by default.
+
+`GradiumSttV2ScorerAdapter` ("Gradium STTv2 scorer") reports the same plugin's
+end-of-turn score itself as `p_eot`, swept by the bench like any score-valued adapter.
+It is the trade-off the presets choose from, not what the plugin does: no state machine
+and no flush. The stream is the one the weights were trained on: all audio sent at once,
+never flushed, each step scored by the weight set for the row's language, each grid
+point taking the score of the last step at or before it.
 
 `BatonAdapter` scores each turn with one stateless `POST /v1/turn` to
 JoinIn AI Baton, a hosted end-of-turn model. It sends the 16kHz PCM16 audio
