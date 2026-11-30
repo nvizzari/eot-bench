@@ -22,6 +22,16 @@ layer (`TurnMachine`):
 `GradiumSttV2ScorerAdapter` is a second entry: the plugin's score itself as `p_eot`, on
 an unflushed stream, swept by the bench (see its docstring).
 
+Acoustic model: when the bundled weights carry acoustic trees (format 3) and
+`onnxruntime` is installed, the plugin runs its acoustic model on the audio it sends
+(`stt_v2/acoustic.py`), and so do both adapters, on the row's PCM: the energy trigger
+follows the audio as it is sent and each score is reported before the next step, as the
+plugin does when one inference fits in a step. Without `onnxruntime` the plugin runs
+without it, and these adapters refuse to score unless `allow_fallback=True`, so a run
+cannot publish the scores of one configuration under the other. The `NoAcoustic`
+variants run the plugin as it runs without the extra, whatever is installed, as the
+reference for the acoustic model's gain.
+
 Audio is sent in lockstep with the steps, `LOCKSTEP_LEAD` ahead, and stops while a flush
 is unanswered, as the plugin's `tools/eot/collect.py --mode machine` does: a flush lands
 at the same audio position on every run.
@@ -105,6 +115,7 @@ class _Plugin:
     profiles: types.ModuleType
     predictor: types.ModuleType
     machine: types.ModuleType
+    acoustic: types.ModuleType
     revision: str
     """Commit of the checkout, suffixed `-dirty` when `stt_v2/` has local changes."""
 
@@ -113,8 +124,9 @@ class _Plugin:
 def _plugin() -> _Plugin:
     """Import the plugin's turn-taking modules from the checkout at `GRADIUM_STT_V2_SRC`.
 
-    `signals`, `profiles`, `scorer`, `predictor` and `machine` have no I/O and depend
-    only on the standard library and the package's `log` module. The package `__init__` files would
+    `signals`, `profiles`, `scorer`, `predictor`, `machine` and `acoustic` have no I/O
+    and depend only on the standard library, numpy (`acoustic`, plus `onnxruntime` when
+    installed) and the package's `log` module. The package `__init__` files would
     also import `stt.py` and `tts.py`, which need livekit-agents 1.9 while the bench pins
     1.8.11 for the LiveKit turn detector adapter. Empty parent packages are registered
     instead, under a private name so an installed `livekit.plugins.gradium` is untouched,
@@ -138,7 +150,7 @@ def _plugin() -> _Plugin:
             sys.modules[name] = module
     modules = {
         name: importlib.import_module(f"{_PKG}.stt_v2.{name}")
-        for name in ("signals", "profiles", "scorer", "predictor", "machine")
+        for name in ("signals", "profiles", "scorer", "predictor", "machine", "acoustic")
     }
     return _Plugin(**modules, revision=_git_revision(package_dir / "stt_v2"))
 
@@ -181,15 +193,29 @@ def _weight_set_for(plugin: _Plugin, language: str) -> Any:
 
 
 def _check_scorer(
-    plugin: _Plugin, scorer: Any, ready: Any, language: str, row_id: Any, allow_fallback: bool
+    plugin: _Plugin,
+    scorer: Any,
+    ready: Any,
+    language: str,
+    row_id: Any,
+    allow_fallback: bool,
+    acoustic: bool = True,
 ) -> None:
     """Fail a row on which the plugin fell back although its weights cover the language.
 
     That fallback is silent in the plugin (a server model or delay the weights were not
-    trained for), and a run would publish its numbers under the STTv2 name. A language
-    the weights leave out runs the fallback by design and is scored as such.
+    trained for, or an acoustic model that cannot run), and a run would publish its
+    numbers under the STTv2 name. A language the weights leave out runs the fallback by
+    design and is scored as such.
     """
-    if allow_fallback or isinstance(scorer, plugin.scorer.LearnedScorer):
+    if allow_fallback:
+        return
+    if isinstance(scorer, plugin.scorer.LearnedScorer):
+        if acoustic and scorer.weights.acoustic is not None and scorer.acoustic is None:
+            raise RuntimeError(
+                f"STTv2 ran without its acoustic model on row {row_id!r}: install "
+                "onnxruntime (the plugin's `acoustic` extra) or pass allow_fallback=True."
+            )
         return
     if _weight_set_for(plugin, language) is None:
         return
@@ -212,12 +238,15 @@ class _Driver:
     to the speaker, until then). There are no manual flushes and a single connection.
     """
 
-    def __init__(self, plugin: _Plugin, eagerness: str, language: str) -> None:
+    def __init__(
+        self, plugin: _Plugin, eagerness: str, language: str, *, acoustic: bool = True
+    ) -> None:
         # `_Settings.__post_init__`: the presets of the bundled weight set for the
         # language when there is one, the fallback's presets otherwise.
         self._plugin = plugin
         self._eagerness = eagerness
         self.language = language
+        self._acoustic = acoustic
         self._weights = plugin.scorer.DEFAULT_WEIGHTS
         self._fallback_profile = plugin.profiles.FALLBACK_PRESETS.profile(
             eagerness, {}, weights=None
@@ -242,12 +271,35 @@ class _Driver:
         self._pause_flush_answered = False
         self._next_turn_heard = False
         """A word of the next turn arrived while COMMITTED."""
+        self.acoustic_model: Any = None
+        """`SpeechStream._acoustic`: the scorer's acoustic model, when it runs."""
+        self.tail = plugin.acoustic.AudioTail() if plugin.acoustic.runtime_available() else None
+        """`SpeechStream._tail`: the connection's audio and the acoustic trigger."""
 
     def _profile_for(self, scorer: Any) -> Any:
         """`_Settings.profile_for`."""
         if isinstance(scorer, self._plugin.scorer.LearnedScorer):
-            return scorer.weights.presets.profile(self._eagerness, {}, weights=self._weights)
+            return scorer.presets.profile(self._eagerness, {}, weights=self._weights)
         return self._fallback_profile
+
+    async def on_audio_sent(self, pcm: bytes) -> None:
+        """`SpeechStream._send_audio` after a frame went out: the trigger's events, with
+        each score computed before the next frame is sent, so it is in before the steps
+        that follow it (audio runs `LOCKSTEP_LEAD` ahead of them)."""
+        if self.tail is None:
+            return
+        events = self.tail.push(pcm)
+        model = self.acoustic_model
+        if model is None:
+            return
+        acoustic = self._plugin.acoustic
+        for event in events:
+            if isinstance(event, acoustic.SilenceEnded):
+                self.predictor.on_acoustic(None, event.time)
+                continue
+            self.predictor.on_acoustic_request(event.time)
+            score = await asyncio.to_thread(model.score, event.audio)
+            self.predictor.on_acoustic(score, event.time)
 
     def setup(self) -> dict[str, Any]:
         """`SpeechStream._connect_ws`, with the plugin's defaults for every other option."""
@@ -354,17 +406,46 @@ class _Driver:
 
     def _install_scorer(self, ready: Any) -> None:
         """`SpeechStream._install_scorer`: the scorer for the connection's language and
-        the server's model and delay."""
-        scorer = self._plugin.scorer.load_scorer(
-            self._weights,
-            language=self.language,
-            model=ready.model,
-            delay_in_frames=ready.delay_in_frames,
+        the server's model and delay, with its acoustic model when it runs."""
+        scorer, self.acoustic_model = _load_scorer(
+            self._plugin, self._weights, self.language, ready, self._acoustic
         )
         self.predictor.set_scorer(scorer)
         self.predictor.profile = self._profile_for(scorer)
         self.ready = ready
         self.scorer_name = scorer.name
+
+
+def _load_scorer(
+    plugin: _Plugin, weights: Any, language: str, ready: Any, acoustic: bool
+) -> tuple[Any, Any]:
+    """`stt_v2.stt._load_scorer`: the scorer, and its acoustic model when it has one that
+    runs (otherwise the weights' format 1 trees). Without `acoustic`, the plugin as it
+    runs without the `acoustic` extra."""
+    scorer = plugin.scorer.load_scorer(
+        weights,
+        language=language,
+        model=ready.model,
+        delay_in_frames=ready.delay_in_frames,
+        acoustic=acoustic,
+    )
+    if not acoustic or not isinstance(scorer, plugin.scorer.LearnedScorer) or scorer.acoustic is None:
+        return scorer, None
+    model = plugin.acoustic.load_model(scorer.acoustic)
+    if model is None:
+        return plugin.scorer.LearnedScorer(scorer.weights), None
+    return scorer, model
+
+
+def _turn_acoustic(plugin: _Plugin, pcm: bytes, model: Any) -> list[tuple[float, float | None]]:
+    """The turn's acoustic events, scored, as the plugin produces them while sending it."""
+    tail = plugin.acoustic.AudioTail()
+    out: list[tuple[float, float | None]] = []
+    for i in range(0, len(pcm), FRAME_BYTES):
+        for event in tail.push(pcm[i : i + FRAME_BYTES]):
+            is_fire = isinstance(event, plugin.acoustic.Silence)
+            out.append((event.time, model.score(event.audio) if is_fire else None))
+    return out
 
 
 def _setup_message(delay_in_frames: int, language: str) -> dict[str, Any]:
@@ -381,6 +462,7 @@ class GradiumSttV2Adapter:
     """Gradium `STTv2` at one eagerness preset; see the module docstring."""
 
     eagerness = "balanced"
+    acoustic = True
 
     def __init__(
         self,
@@ -413,11 +495,12 @@ class GradiumSttV2Adapter:
         self.lead = float(lead)
         self.allow_fallback = bool(allow_fallback)
         self.model = "default"
-        self.display_name = f"Gradium STTv2 ({self.eagerness})"
+        suffix = "" if self.acoustic else ", no acoustic model"
+        self.display_name = f"Gradium STTv2 ({self.eagerness}{suffix})"
 
     @property
     def adapter_id(self) -> str:
-        return f"gradium/stt-v2/{self.eagerness}"
+        return f"gradium/stt-v2/{self.eagerness}" + ("" if self.acoustic else "-no-acoustic")
 
     def supports_language(self, lang_code: str) -> bool:
         return supports_any_benchmark_language(lang_code)
@@ -432,7 +515,7 @@ class GradiumSttV2Adapter:
         api_key = resolve_api_key("GRADIUM_API_KEY")
         pcm, audio_sec = prepare_pcm16_audio(row, sample_rate=SAMPLE_RATE)
         language = language_hint(row_language(row))
-        driver = _Driver(plugin, self.eagerness, language)
+        driver = _Driver(plugin, self.eagerness, language, acoustic=self.acoustic)
         timeline = _Timeline()
         headers = {"x-api-key": api_key, "x-api-source": API_SOURCE}
         async with aiohttp.ClientSession() as http:
@@ -453,7 +536,13 @@ class GradiumSttV2Adapter:
         if driver.ready is None:
             raise RuntimeError(f"Gradium sent no `ready` for row {row['id']!r}.")
         _check_scorer(
-            plugin, driver.predictor.scorer, driver.ready, language, row["id"], self.allow_fallback
+            plugin,
+            driver.predictor.scorer,
+            driver.ready,
+            language,
+            row["id"],
+            self.allow_fallback,
+            self.acoustic,
         )
         session = {
             "event": "Session",
@@ -466,6 +555,7 @@ class GradiumSttV2Adapter:
                     "delay_in_frames": driver.ready.delay_in_frames,
                     "language_hint": language,
                     "eagerness": self.eagerness,
+                    "acoustic": driver.acoustic_model is not None,
                     "lead": self.lead,
                     "malformed_messages": driver.malformed,
                 },
@@ -490,6 +580,12 @@ class GradiumSttV2PrudentAdapter(GradiumSttV2Adapter):
     eagerness = "prudent"
 
 
+class GradiumSttV2NoAcousticAdapter(GradiumSttV2Adapter):
+    """`GradiumSttV2Adapter` without the acoustic model: the reference for its gain."""
+
+    acoustic = False
+
+
 class GradiumSttV2ScorerAdapter:
     """The `STTv2` end-of-turn score itself, as `p_eot`, swept by the bench.
 
@@ -502,10 +598,14 @@ class GradiumSttV2ScorerAdapter:
     weight set for the row's language (the `passive` trees, as no flush is sent). A grid
     point takes the score of the last step at or before it, as in `tools/eot/train.py`.
     A language the weights leave out is scored by the plugin's `min(p2, p3)` fallback.
+    With the acoustic model, each acoustic score reaches the scorer before the first step
+    at or after the audio it describes, as in the plugin's training tools
+    (`tools/eot/common.AcousticFeed`).
     """
 
     model = "default"
     display_name = "Gradium STTv2 scorer"
+    acoustic = True
 
     def __init__(
         self,
@@ -526,7 +626,7 @@ class GradiumSttV2ScorerAdapter:
 
     @property
     def adapter_id(self) -> str:
-        return "gradium/stt-v2/scorer"
+        return "gradium/stt-v2/scorer" + ("" if self.acoustic else "-no-acoustic")
 
     def supports_language(self, lang_code: str) -> bool:
         return supports_any_benchmark_language(lang_code)
@@ -541,7 +641,7 @@ class GradiumSttV2ScorerAdapter:
         api_key = resolve_api_key("GRADIUM_API_KEY")
         pcm, audio_sec = prepare_pcm16_audio(row, sample_rate=SAMPLE_RATE)
         language = language_hint(row_language(row))
-        stream = _PassiveScores(plugin, language)
+        stream = _PassiveScores(plugin, language, pcm, acoustic=self.acoustic)
         headers = {"x-api-key": api_key, "x-api-source": API_SOURCE}
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(self.url, headers=headers, heartbeat=None) as ws:
@@ -559,7 +659,13 @@ class GradiumSttV2ScorerAdapter:
         if stream.ready is None or stream.scorer is None:
             raise RuntimeError(f"Gradium sent no `ready` for row {row['id']!r}.")
         _check_scorer(
-            plugin, stream.scorer, stream.ready, language, row["id"], self.allow_fallback
+            plugin,
+            stream.scorer,
+            stream.ready,
+            language,
+            row["id"],
+            self.allow_fallback,
+            self.acoustic,
         )
         session = {
             "event": "Session",
@@ -568,6 +674,7 @@ class GradiumSttV2ScorerAdapter:
                 {
                     "plugin_revision": plugin.revision,
                     "scorer": stream.scorer.name,
+                    "acoustic": stream.acoustic_model is not None,
                     "server_model": stream.ready.model,
                     "delay_in_frames": stream.ready.delay_in_frames,
                     "language_hint": language,
@@ -590,12 +697,25 @@ class GradiumSttV2ScorerAdapter:
         }
 
 
+class GradiumSttV2ScorerNoAcousticAdapter(GradiumSttV2ScorerAdapter):
+    """`GradiumSttV2ScorerAdapter` without the acoustic model: the reference for its gain."""
+
+    display_name = "Gradium STTv2 scorer (no acoustic model)"
+    acoustic = False
+
+
 class _PassiveScores:
     """One unflushed stream, every step scored as `tools/eot/common.Driver` does."""
 
-    def __init__(self, plugin: _Plugin, language: str) -> None:
+    def __init__(
+        self, plugin: _Plugin, language: str, pcm: bytes = b"", *, acoustic: bool = True
+    ) -> None:
         self._plugin = plugin
         self._language = language
+        self._pcm = pcm
+        self._use_acoustic = acoustic
+        self.acoustic_model: Any = None
+        self._acoustic: list[tuple[float, float | None]] = []
         loaded = _weight_set_for(plugin, language)
         fallback = plugin.profiles.FALLBACK_PRESETS
         self.delay_in_frames = (loaded.presets if loaded is not None else fallback).delay_in_frames
@@ -632,16 +752,25 @@ class _PassiveScores:
                 raise RuntimeError(f"Gradium error: {sig.message} (code {sig.code})")
             if isinstance(sig, signals.Ready):
                 self.ready = sig
-                self.scorer = self._plugin.scorer.load_scorer(
+                self.scorer, self.acoustic_model = _load_scorer(
+                    self._plugin,
                     self._plugin.scorer.DEFAULT_WEIGHTS,
-                    language=self._language,
-                    model=sig.model,
-                    delay_in_frames=sig.delay_in_frames,
+                    self._language,
+                    sig,
+                    self._use_acoustic,
                 )
+                if self.acoustic_model is not None:
+                    self._acoustic = await asyncio.to_thread(
+                        _turn_acoustic, self._plugin, self._pcm, self.acoustic_model
+                    )
             elif self.scorer is None:
                 continue  # nothing is scored before `ready` names the model
             elif isinstance(sig, signals.Step):
                 audio_time = sig.audio_time
+                tolerance = self._plugin.scorer.ACOUSTIC_TIME_TOLERANCE
+                while self._acoustic and self._acoustic[0][0] <= audio_time + tolerance:
+                    when, score = self._acoustic.pop(0)
+                    self.scorer.on_acoustic(score, when)
                 self.times.append(_audio_time(audio_time))
                 self.scores.append(float(self.scorer.on_step(sig)))
             elif isinstance(sig, signals.Word):
@@ -734,6 +863,7 @@ async def _lockstep(
         while sent < len(frames) and sent * STEP_S < audio_time + lead - _EPS:
             audio = base64.b64encode(frames[sent]).decode("ascii")
             await ws.send_str(json.dumps({"type": "audio", "audio": audio}))
+            await driver.on_audio_sent(frames[sent])
             sent += 1
         if (
             sent == len(frames)

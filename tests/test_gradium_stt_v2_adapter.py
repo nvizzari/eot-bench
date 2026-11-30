@@ -228,7 +228,9 @@ def test_scorer_stream_scores_every_step_with_the_weights_for_the_language(plugi
     asyncio.run(stream.run(server, b"\0" * (2 * n_samples)))
 
     assert server.flushes_received == 0
-    assert stream.scorer.name == weights.name
+    # with `onnxruntime`, the acoustic scorer of the same weight set; the audio is silent
+    # from the start, its trigger never fires, and its scores are those of these trees
+    assert stream.scorer.weights.name == weights.name
     # the plugin scores the server's float32 times, as the training recordings hold them
     reference = plugin.scorer.LearnedScorer(weights)
     expected = []
